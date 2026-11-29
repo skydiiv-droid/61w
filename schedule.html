@@ -223,6 +223,9 @@
     .sheet-scroll {
       flex: 1; overflow: auto;
       -webkit-overflow-scrolling: touch;
+      /* 셀 꾹 누르기(관리자 팀 지정) 중 모바일 텍스트 선택/돋보기/복사 메뉴 방지 */
+      -webkit-user-select: none; user-select: none;
+      -webkit-touch-callout: none;
     }
     .sheet-grid {
       display: inline-block; min-width: 100%;
@@ -2913,7 +2916,9 @@
               <span style={{ flex: 1, fontSize: 11 }}>
                 {isComparing
                   ? <>{me.name} <strong>vs</strong> {compareSabuns.map(s => allUsers[s]?.name || s).join(", ")} 비교 중</>
-                  : <>{viewingUser?.name || viewingSabun} 듀티 조회 중 (수정 불가)</>}
+                  : meIsAdmin
+                    ? <>{viewingUser?.name || viewingSabun} 듀티 조회 중 · 날짜를 누르면 수정</>
+                    : <>{viewingUser?.name || viewingSabun} 듀티 조회 중 (수정 불가)</>}
               </span>
               <button className="return-btn" onClick={returnToMe}>내 캘린더로</button>
             </div>
@@ -3016,6 +3021,8 @@
               viewingSabun={viewingSabun}
               mySabun={me.sabun}
               onShortTap={day => {
+                // 관리자 + 타인 조회: 일별 모달(내 근무 기준)은 의미 없으므로 그 사람 근무 수정 바로 열기
+                if (isViewing && meIsAdmin) { setQuickEditDay(day); return; }
                 setOpenDay(day);
                 if (!isViewing) {
                   markDayAcked(isoDate(year, month, day));
@@ -3064,6 +3071,11 @@
               ✎ {month}월 듀티 입력
             </button>
           )}
+          {isViewing && meIsAdmin && viewingUser && (
+            <button className="fab" onClick={() => setActiveModal("dutyInputOther")}>
+              ✎ {viewingUser.name} {month}월 듀티 입력
+            </button>
+          )}
 
           {activeModal === "profile" && (
             <ProfileModal me={me} onClose={close} onLogout={onLogout}
@@ -3088,6 +3100,14 @@
               currentDuties={myDutiesObj}
               allUsers={allUsers} allDuties={allDuties} seniority={seniority} orderMap={orderMap}
               isAdmin={meIsAdmin}
+              onClose={close} />
+          )}
+          {activeModal === "dutyInputOther" && isViewing && meIsAdmin && viewingUser && (
+            <DutyInputModal year={year} month={month} sabun={viewingSabun}
+              myTeam={teamForMonth(viewingUser, monthKey)} myName={viewingUser.name}
+              currentDuties={viewingDutiesObj || {}}
+              allUsers={allUsers} allDuties={allDuties} seniority={seniority} orderMap={orderMap}
+              isAdmin={false} targetLabel={viewingUser.name}
               onClose={close} />
           )}
           {activeModal === "contacts" && (
@@ -4760,7 +4780,8 @@
     // ============================================================
     // <DutyInputModal>
     // ============================================================
-    function DutyInputModal({ year, month, sabun, myTeam, myName, currentDuties, allUsers, allDuties, seniority, orderMap, isAdmin, onClose }) {
+    // targetLabel: 관리자가 타인 듀티를 입력할 때 그 사람 이름 (제목 표시용). isAdmin=false로 넘겨 일괄 입력 진입은 숨김
+    function DutyInputModal({ year, month, sabun, myTeam, myName, currentDuties, allUsers, allDuties, seniority, orderMap, isAdmin, targetLabel, onClose }) {
       const { daysInMonth } = getMonthInfo(year, month);
       const [mode, setMode] = useState("me"); // "me" | "bulk"
 
@@ -4941,7 +4962,7 @@
         <div className="modal-backdrop" onClick={onClose}>
           <div className="modal" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
-              <h2 className="modal-title">{month}월 듀티 입력</h2>
+              <h2 className="modal-title">{targetLabel ? `${targetLabel} · ` : ""}{month}월 듀티 입력</h2>
               <button className="modal-close" onClick={onClose} aria-label="닫기">×</button>
             </div>
 
@@ -7424,16 +7445,30 @@
     // 전체보기 셀 (관리자 long-press 가능)
     function SheetCell({ text, style, cls, helperBadge, canEdit, onLong }) {
       const timerRef = useRef(null);
-      const firedRef = useRef(false);
-      const start = () => {
+      const startPosRef = useRef(null);
+      const start = (e) => {
         if (!canEdit) return;
-        firedRef.current = false;
-        timerRef.current = setTimeout(() => { firedRef.current = true; onLong(); }, 450);
+        startPosRef.current = { x: e.clientX, y: e.clientY };
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          startPosRef.current = null;
+          try { window.getSelection()?.removeAllRanges(); } catch {}
+          if (navigator.vibrate) { try { navigator.vibrate(15); } catch {} }
+          onLong();
+        }, 450);
       };
-      const clear = () => { if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; } };
+      const clear = () => {
+        if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+        startPosRef.current = null;
+      };
+      // 스크롤하려고 움직이면 꾹 누르기 취소
+      const move = (e) => {
+        const p = startPosRef.current;
+        if (p && (Math.abs(e.clientX - p.x) > 8 || Math.abs(e.clientY - p.y) > 8)) clear();
+      };
       return (
         <div className={`sheet-cell-day ${cls}`} style={{ ...style, position: "relative" }}
-          onPointerDown={start} onPointerUp={clear} onPointerLeave={clear} onPointerCancel={clear}
+          onPointerDown={start} onPointerMove={move} onPointerUp={clear} onPointerLeave={clear} onPointerCancel={clear}
           onContextMenu={e => e.preventDefault()}>
           {text}
           {helperBadge && <span style={{
