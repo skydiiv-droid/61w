@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com https://www.gstatic.com https://*.firebasedatabase.app https://*.firebaseio.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self' data: https://cdn.jsdelivr.net; img-src 'self' data: blob:; connect-src 'self' https://*.firebasedatabase.app wss://*.firebasedatabase.app https://*.firebaseio.com wss://*.firebaseio.com https://unpkg.com https://www.gstatic.com https://cdn.jsdelivr.net; frame-src 'self' https://*.firebasedatabase.app https://*.firebaseio.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
   <title>61w 듀티</title>
   <link rel="manifest" href="./manifest.json">
   <meta name="theme-color" content="#FAF7F0">
@@ -1592,9 +1593,13 @@
 <body>
   <div id="root"></div>
 
-  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-  <script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
+  <!-- 버전 고정 + 무결성(SRI) 검사: 파일이 한 글자라도 바뀌면 브라우저가 실행을 거부 -->
+  <script crossorigin="anonymous" src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"
+    integrity="sha384-DGyLxAyjq0f9SPpVevD6IgztCFlnMF6oW/XQGmfe+IsZ8TqEiDrcHkMLKI6fiB/Z"></script>
+  <script crossorigin="anonymous" src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"
+    integrity="sha384-gTGxhz21lVGYNMcdJOyq01Edg0jhn/c22nsx0kyqP0TxaV5WVdsSH1fSDUf5YJj1"></script>
+  <script crossorigin="anonymous" src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"
+    integrity="sha384-AISI5AuDG6E8DeEiFMVB3rGQxhZt24OU0avMp+GMV64+tpnA3+Z6F5MT0f96iPva"></script>
 
   <script type="text/babel" data-type="module" data-presets="react">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
@@ -1622,12 +1627,10 @@
 
     // 관리자 권한 체크
     // - 코드 박힌 ADMIN_SABUN은 영구 admin
-    // - 마스터 비번 세션은 무조건 admin
     // - admins 노드에 등록된 사번도 admin
     function isAdminUser(me, admins) {
       if (!me) return false;
       if (me.sabun === ADMIN_SABUN) return true;
-      if (me.isMasterSession) return true;
       if (admins && admins[me.sabun]) return true;
       return false;
     }
@@ -1756,20 +1759,48 @@
       return "full";
     }
 
-    async function hashPassword(sabun, password) {
-      const data = new TextEncoder().encode(sabun + ":" + password);
-      const buf = await crypto.subtle.digest("SHA-256", data);
-      return Array.from(new Uint8Array(buf))
-        .map(b => b.toString(16).padStart(2, "0")).join("");
+    // ============================================================
+    // 비밀번호 해시
+    // 신형: PBKDF2-SHA256 + 사용자별 랜덤 salt. 저장 형식 "pbkdf2$반복수$salt(hex)$hash(hex)"
+    // 구형: SHA-256("사번:비번") — 로그인 성공 시 신형으로 자동 교체
+    // ============================================================
+    const PBKDF2_ITER = 310000;
+    const MIN_PASSWORD_LEN = 8;
+    function bytesToHex(buf) {
+      return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
     }
-
-    // 마스터 비번 (사번 무관, salt 없음)
-    const MASTER_PASSWORD_HASH = "1a5cbe1e32ed75544715f4a134f680842fb231232045de6e01603ce77e8a7cbc";
-    async function sha256(str) {
-      const data = new TextEncoder().encode(str);
-      const buf = await crypto.subtle.digest("SHA-256", data);
-      return Array.from(new Uint8Array(buf))
-        .map(b => b.toString(16).padStart(2, "0")).join("");
+    function hexToBytes(hex) {
+      const out = new Uint8Array(hex.length / 2);
+      for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+      return out;
+    }
+    async function pbkdf2Hex(password, salt, iterations) {
+      const key = await crypto.subtle.importKey(
+        "raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+      const bits = await crypto.subtle.deriveBits(
+        { name: "PBKDF2", hash: "SHA-256", salt, iterations }, key, 256);
+      return bytesToHex(bits);
+    }
+    async function legacyHash(sabun, password) {
+      const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sabun + ":" + password));
+      return bytesToHex(buf);
+    }
+    async function makeLoginHash(password) {
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const h = await pbkdf2Hex(password, salt, PBKDF2_ITER);
+      return `pbkdf2$${PBKDF2_ITER}$${bytesToHex(salt)}$${h}`;
+    }
+    // 반환: { ok, needsUpgrade } — needsUpgrade면 로그인 성공 후 신형 해시로 다시 저장
+    async function verifyLoginHash(sabun, password, stored) {
+      if (!stored || typeof stored !== "string") return { ok: false, needsUpgrade: false };
+      if (stored.startsWith("pbkdf2$")) {
+        const [, iterStr, saltHex, hashHex] = stored.split("$");
+        const iter = parseInt(iterStr, 10);
+        if (!iter || !saltHex || !hashHex) return { ok: false, needsUpgrade: false };
+        const h = await pbkdf2Hex(password, hexToBytes(saltHex), iter);
+        return { ok: h === hashHex, needsUpgrade: iter < PBKDF2_ITER };
+      }
+      return { ok: (await legacyHash(sabun, password)) === stored, needsUpgrade: true };
     }
 
     // ============================================================
@@ -2217,7 +2248,6 @@
             // 72시간 경과 확인 (savedAt 없으면 구버전 세션 → 그냥 통과시키고 갱신)
             if (savedAt && (Date.now() - savedAt > SESSION_TTL)) {
               localStorage.removeItem("61w-session");
-              sessionStorage.removeItem("61w-master-session");
               setBootDone(true);
               return;
             }
@@ -2225,14 +2255,14 @@
             if (snap.exists()) {
               const devId = getDeviceId();
               const sessSnap = await get(ref(db, `sessions/${sabun}/${devId}`));
-              const isMasterSession = sessionStorage.getItem("61w-master-session") === "true";
-              // 이 기기 세션이 원격으로 삭제됐으면 조용히 로그아웃 (마스터 세션은 예외)
-              if (!sessSnap.exists() && !isMasterSession) {
+              // 이 기기 세션이 없으면(원격 로그아웃 등) 조용히 로그아웃
+              if (!sessSnap.exists()) {
                 localStorage.removeItem("61w-session");
                 setBootDone(true);
                 return;
               }
-              setMe({ sabun, ...snap.val(), isMasterSession });
+              const { loginHash: _h, ...profile } = snap.val();
+              setMe({ sabun, ...profile });
               // 접속 시 만료 시점 갱신 (sliding window)
               localStorage.setItem("61w-session", JSON.stringify({ sabun, savedAt: Date.now() }));
               // 세션 등록/lastSeen 갱신은 감지 useEffect에서 처리
@@ -2249,17 +2279,14 @@
 
       const handleLogin = (sabun, userData) => {
         localStorage.setItem("61w-session", JSON.stringify({ sabun, savedAt: Date.now() }));
-        if (userData.isMasterSession) {
-          sessionStorage.setItem("61w-master-session", "true");
-        } else {
-          sessionStorage.removeItem("61w-master-session");
-          // 세션 등록은 setMe 이후 감지 useEffect에서 처리 (등록 성공 확인 후 구독)
-        }
-        setMe({ sabun, ...userData });
+        sessionStorage.removeItem("61w-master-session"); // 구버전 마스터 플래그 정리
+        // 세션 등록은 setMe 이후 감지 useEffect에서 처리 (등록 성공 확인 후 구독)
+        const { loginHash: _h, ...profile } = userData;
+        setMe({ sabun, ...profile });
       };
       const handleLogout = () => {
         const saved = localStorage.getItem("61w-session");
-        if (saved && !sessionStorage.getItem("61w-master-session")) {
+        if (saved) {
           try {
             const { sabun } = JSON.parse(saved);
             remove(ref(db, `sessions/${sabun}/${getDeviceId()}`)).catch(() => {});
@@ -2274,7 +2301,7 @@
       // 구독 전에 registerSession 성공을 확인. 실패하면 구독하지 않고 재시도
       // (등록 실패 상태에서 구독하면 "세션 없음"으로 읽고 오작동하므로)
       useEffect(() => {
-        if (!me || me.isMasterSession) return;
+        if (!me) return;
         const devId = getDeviceId();
         let cancelled = false;
         let unsub = null;
@@ -2373,17 +2400,18 @@
             sabun = matches[0][0];
             user = matches[0][1];
           }
-          const masterMatch = (await sha256(password)) === MASTER_PASSWORD_HASH;
-          const normalMatch = (await hashPassword(sabun, password)) === user.loginHash;
-          if (!masterMatch && !normalMatch) {
+          const { ok, needsUpgrade } = await verifyLoginHash(sabun, password, user.loginHash);
+          if (!ok) {
             setErr("비밀번호가 일치하지 않아요.");
             setBusy(false); return;
           }
-          // 마스터 비번 세션은 관리자 권한 자동 부여
-          const userWithFlag = masterMatch && !normalMatch
-            ? { ...user, isMasterSession: true }
-            : user;
-          onLogin(sabun, userWithFlag);
+          // 구형 해시면 이번 로그인에서 신형으로 교체 (실패해도 로그인은 진행, 다음에 다시 시도)
+          if (needsUpgrade) {
+            try {
+              await update(ref(db, `users/${sabun}`), { loginHash: await makeLoginHash(password) });
+            } catch (e) { console.error("비밀번호 해시 갱신 실패", e); }
+          }
+          onLogin(sabun, user);
         } catch (e) {
           console.error(e);
           setErr("로그인 중 오류가 발생했어요.");
@@ -2452,7 +2480,7 @@
         if (!TEAMS.includes(team)) return setErr("팀을 선택해 주세요.");
         const hireISO = hireDateToISO(hireDate);
         if (!hireISO) return setErr("입사일은 8자리 숫자(YYYYMMDD)로 입력해 주세요.");
-        if (password.length < 4) return setErr("비밀번호는 4자 이상이어야 해요.");
+        if (password.length < MIN_PASSWORD_LEN) return setErr(`비밀번호는 ${MIN_PASSWORD_LEN}자 이상이어야 해요.`);
         if (password !== password2) return setErr("비밀번호가 일치하지 않아요.");
 
         setBusy(true);
@@ -2469,7 +2497,7 @@
               setBusy(false); return;
             }
           }
-          const loginHash = await hashPassword(sabun, password);
+          const loginHash = await makeLoginHash(password);
           const userData = {
             name: name.trim(), team, hireDate: hireISO,
             phone: phone.replace(/\D/g, ""),
@@ -5583,11 +5611,11 @@
 
       const submit = async () => {
         setErr("");
-        if (pw.length < 4) return setErr("비밀번호는 4자 이상이어야 해요.");
+        if (pw.length < MIN_PASSWORD_LEN) return setErr(`비밀번호는 ${MIN_PASSWORD_LEN}자 이상이어야 해요.`);
         if (pw !== pw2) return setErr("비밀번호가 일치하지 않아요.");
         setBusy(true);
         try {
-          const newHash = await hashPassword(sabun, pw);
+          const newHash = await makeLoginHash(pw);
           await update(ref(db, `users/${sabun}`), { loginHash: newHash });
           setDone(true);
         } catch (e) {
@@ -7561,6 +7589,24 @@
         catch (e) { console.error(e); alert("삭제 실패"); }
       };
 
+      // 비밀번호 초기화 (마스터 비번 대체) — 임시 비번 설정 + 그 사람 모든 기기 로그아웃
+      const resetPassword = async (u) => {
+        const pw = prompt(
+          `${u.name}(${u.sabun}) 임시 비밀번호 (${MIN_PASSWORD_LEN}자 이상)\n` +
+          `초기화하면 이 사람의 모든 기기가 로그아웃돼요.`);
+        if (pw == null) return;
+        if (pw.length < MIN_PASSWORD_LEN) { alert(`${MIN_PASSWORD_LEN}자 이상 입력해 주세요.`); return; }
+        try {
+          await update(ref(db), {
+            [`users/${u.sabun}/loginHash`]: await makeLoginHash(pw),
+            [`sessions/${u.sabun}`]: null,
+          });
+          alert("초기화했어요. 임시 비밀번호를 본인에게 전달하고, 로그인 후 바로 바꾸도록 안내해 주세요.");
+        } catch (e) {
+          console.error(e); alert("초기화 실패");
+        }
+      };
+
       const toggleAdmin = async (sabun, isCurrentlyAdmin) => {
         if (sabun === ADMIN_SABUN) {
           alert("기본 관리자는 변경할 수 없어요.");
@@ -7611,6 +7657,14 @@
                         <span style={{ fontWeight: 500 }}>{u.name}</span>
                         <span style={{ fontSize: 11, color: "var(--text-soft)", fontFamily: "ui-monospace, monospace" }}>{u.sabun}</span>
                       </div>
+                      {!u.noLogin && (
+                        <button type="button" onClick={() => resetPassword(u)}
+                          style={{
+                            marginRight: 10, padding: "4px 8px", fontSize: 11, fontWeight: 600,
+                            border: "1px solid var(--border)", borderRadius: 6,
+                            background: "var(--surface)", color: "var(--text-mute)", whiteSpace: "nowrap",
+                          }}>비번 초기화</button>
+                      )}
                       <button className={`toggle ${isAdm ? "on" : ""}`}
                         onClick={() => toggleAdmin(u.sabun, isAdm)}
                         disabled={isMain}
